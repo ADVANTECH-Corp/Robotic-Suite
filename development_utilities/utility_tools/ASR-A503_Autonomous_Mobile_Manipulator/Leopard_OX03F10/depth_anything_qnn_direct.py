@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 import os
 import re
+import sys
 import glob
 import time
 import hashlib
 import ctypes
+import argparse
 import subprocess
+
+os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+
 import numpy as np
 import cv2
 import gi
@@ -14,9 +19,10 @@ gi.require_version("Gst", "1.0")
 from gi.repository import Gst
 
 # ================= 參數設定 =================
-MODEL_PATH = "/opt/model/Depth-Anything-V2.bin"
+DEMO_DIR = os.path.expanduser(os.environ.get("DEMO_DIR", "~/asr_a503_demo"))
 BACKEND_PATH = "/usr/lib/libQnnHtp.so"
 SYSTEM_LIB_PATH = "/usr/lib/libQnnSystem.so"
+DEFAULT_CAMERA_ID = 3
 
 # 顯示視窗與子母畫面 (PiP) 設定
 DISPLAY_W = 640
@@ -24,15 +30,34 @@ DISPLAY_H = 360
 PIP_SCALE = 0.30   # RGB 子母畫面佔主畫面寬高的比例 (0.30 -> 192x108)
 PIP_MARGIN = 10    # 子母畫面距離右下角邊緣的像素間距
 
-# GStreamer Pipeline
-PIPELINE_STR = """
-qtiqmmfsrc camera=1
+def resolve_default_model():
+    for path in (
+        os.path.join(DEMO_DIR, "depth_anything_qnn_direct", "Depth-Anything-V2.bin"),
+        os.path.join(DEMO_DIR, "Depth-Anything-V2.bin"),
+        "/opt/model/Depth-Anything-V2.bin",
+    ):
+        if os.path.isfile(path):
+            return path
+    return os.path.join(DEMO_DIR, "depth_anything_qnn_direct", "Depth-Anything-V2.bin")
+
+def build_pipeline(camera_id):
+    return f"""
+qtiqmmfsrc camera={camera_id}
 ! video/x-raw,format=NV12,width=640,height=360,framerate=15/1
 ! videoflip method=counterclockwise
 ! videoconvert
 ! video/x-raw,format=BGR
 ! appsink name=sink emit-signals=false drop=true max-buffers=1
 """
+
+def parse_args():
+    argv = list(sys.argv[1:])
+    if len(argv) >= 2 and argv[0] == "camera":
+        argv[0] = "--camera"
+    parser = argparse.ArgumentParser(description="GMSL Depth Anything V2 QNN HTP inference on ASR-A503")
+    parser.add_argument("-c", "--camera", type=int, default=DEFAULT_CAMERA_ID, help="qtiqmmfsrc camera index (default: 3)")
+    parser.add_argument("-m", "--model", type=str, default=None, help="Path to Depth-Anything-V2.bin (default: search ~/asr_a503_demo)")
+    return parser.parse_args(argv)
 
 # QNN DataType 常數 (對應 QnnTypes.h)
 QNN_DATATYPE_INT_8 = 0x0008
@@ -659,6 +684,10 @@ class DirectQnnDepthEstimator:
 
 
 def main():
+    args = parse_args()
+    camera_id = args.camera
+    model_path = os.path.expanduser(args.model) if args.model else resolve_default_model()
+
     if "DISPLAY" not in os.environ and "WAYLAND_DISPLAY" not in os.environ:
         os.environ["DISPLAY"] = ":0"
 
@@ -668,16 +697,18 @@ def main():
         cur_adsp = os.environ.get("ADSP_LIBRARY_PATH", "")
         os.environ["ADSP_LIBRARY_PATH"] = ";".join(dsp_dirs + ([cur_adsp] if cur_adsp else []))
 
-    estimator = DirectQnnDepthEstimator(MODEL_PATH, BACKEND_PATH, SYSTEM_LIB_PATH)
+    print(f"[INFO] Camera : qtiqmmfsrc camera={camera_id}")
+    print(f"[INFO] Model  : {model_path}")
+    estimator = DirectQnnDepthEstimator(model_path, BACKEND_PATH, SYSTEM_LIB_PATH)
 
     Gst.init(None)
-    pipeline = Gst.parse_launch(PIPELINE_STR)
+    pipeline = Gst.parse_launch(build_pipeline(camera_id))
     appsink = pipeline.get_by_name("sink")
 
     ret = pipeline.set_state(Gst.State.PLAYING)
     if ret == Gst.StateChangeReturn.FAILURE:
         estimator.close()
-        raise RuntimeError("GStreamer Pipeline 啟動失敗，請檢查 camera=1 是否被其他程式佔用。")
+        raise RuntimeError(f"GStreamer Pipeline 啟動失敗，請檢查 camera={camera_id} 是否被其他程式佔用。")
 
     win_name = "Leopard OX03F10 Depth Anything V2"
     # WINDOW_GUI_NORMAL 關閉 OpenCV 內建的上下工具列與座標狀態列

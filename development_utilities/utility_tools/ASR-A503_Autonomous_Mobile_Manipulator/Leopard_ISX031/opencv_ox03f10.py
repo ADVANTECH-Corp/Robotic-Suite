@@ -7,8 +7,13 @@ NPU Acceleration via QNN HTP Delegate & ai-edge-litert.
 """
 
 import os
+import sys
+import glob
 import time
 import signal
+import argparse
+
+os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 import cv2
 import numpy as np
@@ -68,9 +73,46 @@ def load_labels(path):
     with open(path, "r", encoding="utf-8") as f:
         return [line.strip() for line in f.readlines() if line.strip()]
 
-def build_pipeline():
+def resolve_default_model():
+    demo_dir = os.path.expanduser(os.environ.get("DEMO_DIR", "~/asr_a503_demo"))
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        *sorted(glob.glob(os.path.join(demo_dir, "yolov8_det-tflite-w8a8", "**", "*.tflite"), recursive=True)),
+        os.path.join(demo_dir, "yolov8n_det.tflite"),
+        os.path.join(demo_dir, "yolov8_det.tflite"),
+        os.path.join(script_dir, "yolov8n_det.tflite"),
+        os.path.join(script_dir, "yolov8_det.tflite"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return os.path.join(demo_dir, "yolov8_det-tflite-w8a8", "yolov8_det.tflite")
+
+def resolve_default_labels():
+    demo_dir = os.path.expanduser(os.environ.get("DEMO_DIR", "~/asr_a503_demo"))
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    for path in (
+        os.path.join(script_dir, "labels.txt"),
+        os.path.join(demo_dir, "yolov8_det-tflite-w8a8", "labels.txt"),
+        os.path.join(demo_dir, "labels.txt"),
+    ):
+        if os.path.isfile(path):
+            return path
+    return os.path.join(script_dir, "labels.txt")
+
+def parse_args():
+    argv = list(sys.argv[1:])
+    if len(argv) >= 2 and argv[0] == "camera":
+        argv[0] = "--camera"
+    parser = argparse.ArgumentParser(description="GMSL YOLOv8n NPU inference on ASR-A503")
+    parser.add_argument("-c", "--camera", type=int, default=CAMERA_ID, help="qtiqmmfsrc camera index (default: 2)")
+    parser.add_argument("-m", "--model", type=str, default=None, help="Path to YOLOv8n .tflite model (default: search ~/asr_a503_demo)")
+    parser.add_argument("-l", "--labels", type=str, default=None, help="Path to labels.txt")
+    return parser.parse_args(argv)
+
+def build_pipeline(camera_id):
     pipeline = f"""
-    qtiqmmfsrc name=camsrc camera={CAMERA_ID}
+    qtiqmmfsrc name=camsrc camera={camera_id}
     ! video/x-raw,format=NV12,width={WIDTH},height={HEIGHT},framerate={FPS}/1
     ! videoflip method=counterclockwise
     ! videoconvert
@@ -225,10 +267,18 @@ def make_ui_view(frame, fps_display):
 # ---------------------------------------------------------
 
 def main():
+    args = parse_args()
+    camera_id = args.camera
+    model_path = os.path.expanduser(args.model) if args.model else resolve_default_model()
+    label_path = os.path.expanduser(args.labels) if args.labels else resolve_default_labels()
+
     os.environ.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
     os.environ.setdefault("WAYLAND_DISPLAY", "wayland-0")
+    os.environ.setdefault("ADSP_LIBRARY_PATH", "/usr/lib/dsp/cdsp;.")
 
-    labels = load_labels(LABEL_PATH)
+    print(f"[INFO] Model  : {model_path}")
+    print(f"[INFO] Labels : {label_path}")
+    labels = load_labels(label_path)
     print(f"[INFO] Loaded {len(labels)} labels.")
 
     print("[INFO] Initializing TFLite with Qualcomm QNN HTP Delegate...")
@@ -238,13 +288,13 @@ def main():
             options={"backend_type": "htp"}
         )
         interpreter = tflite.Interpreter(
-            model_path=MODEL_PATH,
+            model_path=model_path,
             experimental_delegates=[qnn_delegate]
         )
         print("[INFO] Successfully initialized QNN NPU acceleration!")
     except Exception as e:
         print(f"[WARNING] QNN Delegate initialization failed ({e}), falling back to CPU.")
-        interpreter = tflite.Interpreter(model_path=MODEL_PATH)
+        interpreter = tflite.Interpreter(model_path=model_path)
 
     interpreter.allocate_tensors()
     input_details = interpreter.get_input_details()
@@ -264,9 +314,9 @@ def main():
         running = False
     signal.signal(signal.SIGINT, on_sigint)
 
-    pipeline_desc = build_pipeline()
+    pipeline_desc = build_pipeline(camera_id)
 
-    print(f"[INFO] Camera: qtiqmmfsrc camera={CAMERA_ID}")
+    print(f"[INFO] Camera: qtiqmmfsrc camera={camera_id}")
     print(f"[INFO] Format : NV12 {WIDTH}x{HEIGHT} {FPS}fps")
 
     try:
